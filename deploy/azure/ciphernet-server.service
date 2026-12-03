@@ -1,0 +1,23 @@
+[Unit]
+Description=CipherNet UDP Server (headless)
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ciphernet
+Group=ciphernet
+# server_storage/ được tạo tương đối theo thư mục này: /opt/ciphernet/server_storage
+WorkingDirectory=/opt/ciphernet
+Environment=LANG=C.UTF-8
+EnvironmentFile=/opt/ciphernet/.env
+ExecStart=/usr/bin/java -Xmx384m -jar /opt/ciphernet/udp-server.jar --headless
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ciphernet-server
+
+[Install]
+WantedBy=multi-user.target

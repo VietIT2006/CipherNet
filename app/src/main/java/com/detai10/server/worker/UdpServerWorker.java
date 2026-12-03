@@ -40,6 +40,7 @@ import java.util.function.Consumer;
  */
 public class UdpServerWorker implements Runnable {
 
+    private final InetAddress bindAddress;
     private final int port;
     private volatile String cipherKey;
     private final File storageDir;
@@ -55,6 +56,16 @@ public class UdpServerWorker implements Runnable {
 
     public UdpServerWorker(int port, String cipherKey, File storageDir, DatabaseHelper dbHelper,
                            Consumer<String> logListener, Consumer<HistoryRecord> recordListener) {
+        this(null, port, cipherKey, storageDir, dbHelper, logListener, recordListener);
+    }
+
+    /**
+     * @param bindAddress địa chỉ gắn socket; {@code null} nghĩa là địa chỉ wildcard mặc định.
+     */
+    public UdpServerWorker(InetAddress bindAddress, int port, String cipherKey, File storageDir,
+                           DatabaseHelper dbHelper, Consumer<String> logListener,
+                           Consumer<HistoryRecord> recordListener) {
+        this.bindAddress = bindAddress;
         this.port = port;
         this.cipherKey = VigenereCipher.normalizeKey(
                 cipherKey != null && !cipherKey.trim().isEmpty() ? cipherKey : VigenereCipher.DEFAULT_KEY);
@@ -69,10 +80,10 @@ public class UdpServerWorker implements Runnable {
         if (running) {
             return;
         }
-        if (!storageDir.exists()) {
-            storageDir.mkdirs();
+        if (!storageDir.isDirectory() && !storageDir.mkdirs() && !storageDir.isDirectory()) {
+            log("[ERROR] Khong the tao thu muc luu tru: " + storageDir.getAbsolutePath());
         }
-        socket = new DatagramSocket(port);
+        socket = bindAddress != null ? new DatagramSocket(port, bindAddress) : new DatagramSocket(port);
         running = true;
         workerThread = new Thread(this, "UdpServerWorker-Port-" + port);
         workerThread.setDaemon(true);
@@ -182,10 +193,13 @@ public class UdpServerWorker implements Runnable {
         }
 
         String fileName = payload.getFileName();
+        log("[DATA] Nhan DATA tu " + clientIp + ":" + clientPort + " (" + payload.getMode() + " / " + fileName + ")");
         try {
             ProcessingResult result = executeCorePipeline(payload);
             log("[PIPELINE] Hoan tat Cipher -> File I/O -> Search cho "
                     + result.getFileName() + " (" + result.getMode() + ") trong " + result.getElapsedMs() + " ms");
+
+            log("[FILE] Da luu file: " + result.getSavedFile().getAbsolutePath());
 
             HistoryRecord record = new HistoryRecord(
                     clientIp,
