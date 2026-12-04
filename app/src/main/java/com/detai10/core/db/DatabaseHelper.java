@@ -1,6 +1,14 @@
 package com.detai10.core.db;
 
+import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.CodeSource;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -10,6 +18,7 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 /**
@@ -27,6 +36,11 @@ public class DatabaseHelper implements AutoCloseable {
     private static final String DEFAULT_H2_URL = "jdbc:h2:mem:detai10_db;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE";
     private static final String DEFAULT_H2_USER = "sa";
     private static final String DEFAULT_H2_PASSWORD = "";
+
+    private static final String CONFIG_FILE_NAME = "database.properties";
+    private static final String ENV_DB_URL = "DB_URL";
+    private static final String ENV_DB_USER = "DB_USER";
+    private static final String ENV_DB_PASSWORD = "DB_PASSWORD";
 
     private static final String SQL_CREATE_TABLE_HISTORY =
             "CREATE TABLE IF NOT EXISTS lich_su_xu_ly (" +
@@ -101,10 +115,7 @@ public class DatabaseHelper implements AutoCloseable {
     }
 
     public static DatabaseHelper createMysqlHelper(String host, int port, String dbName, String user, String password) {
-        String url = String.format(
-                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8",
-                host, port, dbName);
-        return new DatabaseHelper(url, user, password);
+        return new DatabaseHelper(buildMysqlUrl(host, port, dbName), user, password);
     }
 
     public static synchronized DatabaseHelper getInstance() {
@@ -119,35 +130,137 @@ public class DatabaseHelper implements AutoCloseable {
     }
 
     private static DatabaseHelper createDefaultHelper() {
-        Properties props = new Properties();
-        try (InputStream is = DatabaseHelper.class.getClassLoader().getResourceAsStream("database.properties")) {
-            if (is != null) {
-                props.load(is);
-                String host = props.getProperty("db.host", "localhost");
-                int port = Integer.parseInt(props.getProperty("db.port", "3306"));
-                String dbName = props.getProperty("db.name", "detai10_db");
-                String user = props.getProperty("db.user", "root");
-                String pass = props.getProperty("db.password", "");
-                String url = String.format(
-                        "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8",
-                        host, port, dbName);
+        DbConfig config = resolveConfig(System.getenv(), externalConfigDirs(),
+                DatabaseHelper.class.getClassLoader());
 
-                try {
-                    DatabaseHelper helper = new DatabaseHelper(url, user, pass);
-                    if (helper.isConnectionAlive()) {
-                        System.out.println("[INFO] Kết nối MySQL cục bộ thành công: " + url);
-                        return helper;
-                    }
-                } catch (Exception e) {
-                    System.err.println("[WARN] Không kết nối được MySQL local, chuyển sang H2 In-Memory DB: " + e.getMessage());
+        if (config != null) {
+            String safeUrl = redactUrl(config.url);
+            System.out.println("[INFO] Cấu hình CSDL lấy từ " + config.source + ": " + safeUrl);
+            try {
+                DatabaseHelper helper = new DatabaseHelper(config.url, config.user, config.password);
+                if (helper.isConnectionAlive()) {
+                    System.out.println("[INFO] Kết nối CSDL thành công: " + safeUrl);
+                    return helper;
                 }
+                System.err.println("[WARN] Không kết nối được CSDL cấu hình từ " + config.source
+                        + ", chuyển sang H2 In-Memory DB (dữ liệu sẽ mất khi tắt Server).");
+            } catch (Exception e) {
+                System.err.println("[WARN] Không kết nối được CSDL, chuyển sang H2 In-Memory DB: " + e.getMessage());
             }
-        } catch (Exception e) {
-            System.err.println("[WARN] Không đọc được database.properties: " + e.getMessage());
         }
 
         System.out.println("[INFO] Sử dụng H2 In-Memory Database cho phiên làm việc.");
         return createInMemoryHelper();
+    }
+
+    /**
+     * Xác định cấu hình CSDL theo thứ tự ưu tiên:
+     * <ol>
+     *   <li>Biến môi trường {@code DB_URL} (kèm {@code DB_USER}, {@code DB_PASSWORD}).</li>
+     *   <li>Tệp {@code database.properties} bên ngoài trong các thư mục {@code externalDirs}.</li>
+     *   <li>Tệp {@code database.properties} trong classpath.</li>
+     * </ol>
+     * Khi không đặt {@code DB_URL}, {@code DB_USER}/{@code DB_PASSWORD} (nếu có) vẫn ghi đè
+     * tài khoản đọc từ tệp, để không phải lưu mật khẩu trên đĩa.
+     *
+     * @return cấu hình tìm được, hoặc {@code null} nếu không có (dùng H2 In-Memory).
+     */
+    static DbConfig resolveConfig(Map<String, String> env, List<File> externalDirs, ClassLoader classLoader) {
+        String envUrl = env.get(ENV_DB_URL);
+        if (envUrl != null && !envUrl.trim().isEmpty()) {
+            return new DbConfig(envUrl.trim(),
+                    env.getOrDefault(ENV_DB_USER, "root"),
+                    env.getOrDefault(ENV_DB_PASSWORD, ""),
+                    "biến môi trường " + ENV_DB_URL);
+        }
+
+        for (File dir : externalDirs) {
+            File file = new File(dir, CONFIG_FILE_NAME);
+            if (!file.isFile()) {
+                continue;
+            }
+            try (Reader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8)) {
+                Properties props = new Properties();
+                props.load(reader);
+                return fromProperties(props, env, "tệp " + file.getAbsolutePath());
+            } catch (IOException | IllegalArgumentException e) {
+                System.err.println("[WARN] Không đọc được " + file.getAbsolutePath() + ": " + e.getMessage());
+            }
+        }
+
+        try (InputStream is = classLoader.getResourceAsStream(CONFIG_FILE_NAME)) {
+            if (is != null) {
+                Properties props = new Properties();
+                props.load(new InputStreamReader(is, StandardCharsets.UTF_8));
+                return fromProperties(props, env, "classpath " + CONFIG_FILE_NAME);
+            }
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("[WARN] Không đọc được database.properties trong classpath: " + e.getMessage());
+        }
+        return null;
+    }
+
+    /**
+     * Dựng cấu hình từ tệp properties. Các khóa {@code db.host/db.port/db.name} được dùng như thiết kế cũ;
+     * {@code db.url} chỉ có hiệu lực khi tệp không khai báo {@code db.host}.
+     */
+    private static DbConfig fromProperties(Properties props, Map<String, String> env, String source) {
+        String url = props.getProperty("db.url", "").trim();
+        if (props.getProperty("db.host") != null || url.isEmpty()) {
+            url = buildMysqlUrl(
+                    props.getProperty("db.host", "localhost").trim(),
+                    Integer.parseInt(props.getProperty("db.port", "3306").trim()),
+                    props.getProperty("db.name", "detai10_db").trim());
+        }
+        return new DbConfig(url,
+                env.getOrDefault(ENV_DB_USER, props.getProperty("db.user", "root")),
+                env.getOrDefault(ENV_DB_PASSWORD, props.getProperty("db.password", "")),
+                source);
+    }
+
+    /** Các thư mục tìm tệp cấu hình bên ngoài: thư mục đang chạy lệnh, rồi thư mục chứa file JAR. */
+    private static List<File> externalConfigDirs() {
+        List<File> dirs = new ArrayList<>();
+        dirs.add(new File(System.getProperty("user.dir", ".")));
+        try {
+            CodeSource codeSource = DatabaseHelper.class.getProtectionDomain().getCodeSource();
+            if (codeSource != null) {
+                File location = new File(codeSource.getLocation().toURI());
+                if (location.isFile()) {
+                    dirs.add(location.getAbsoluteFile().getParentFile());
+                }
+            }
+        } catch (URISyntaxException | IllegalArgumentException | SecurityException e) {
+            System.err.println("[WARN] Không xác định được thư mục chứa file JAR: " + e.getMessage());
+        }
+        return dirs;
+    }
+
+    private static String buildMysqlUrl(String host, int port, String dbName) {
+        return String.format(
+                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&characterEncoding=UTF-8",
+                host, port, dbName);
+    }
+
+    /** Che mật khẩu có thể nằm trong chuỗi JDBC URL trước khi ghi log. */
+    static String redactUrl(String url) {
+        return url.replaceAll("(?i)(password=)[^&;]*", "$1***")
+                .replaceAll("(//[^/:@?]+:)[^/@?]*@", "$1***@");
+    }
+
+    /** Cấu hình kết nối đã được xác định. */
+    static final class DbConfig {
+        final String url;
+        final String user;
+        final String password;
+        final String source;
+
+        DbConfig(String url, String user, String password, String source) {
+            this.url = url;
+            this.user = user;
+            this.password = password;
+            this.source = source;
+        }
     }
 
     public Connection getConnection() throws SQLException {
